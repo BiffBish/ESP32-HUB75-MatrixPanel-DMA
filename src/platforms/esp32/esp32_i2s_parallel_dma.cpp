@@ -31,13 +31,23 @@ Modified heavily for the ESP32 HUB75 DMA library by:
 #endif
 
 #include <driver/gpio.h>
-#if (ESP_IDF_VERSION_MAJOR == 5)
+#if (ESP_IDF_VERSION_MAJOR >= 6)
+#include <esp_rom_gpio.h>
+#include <soc/i2s_reg.h>
+#if defined(CONFIG_IDF_TARGET_ESP32)
+#include <soc/dport_access.h>
+#include <soc/dport_reg.h>
+#endif
+#endif
+#if (ESP_IDF_VERSION_MAJOR >= 5)
 #include <esp_private/periph_ctrl.h>
 #else
 #include <driver/periph_ctrl.h>
 #endif
 #include <soc/gpio_sig_map.h>
+#if (ESP_IDF_VERSION_MAJOR < 6)
 #include <soc/i2s_periph.h> //includes struct and reg
+#endif
 
 
 #if defined (ARDUINO_ARCH_ESP32)
@@ -87,7 +97,11 @@ Modified heavily for the ESP32 HUB75 DMA library by:
 	{
 		if (pin >= 0)
 		{
-		  gpio_pad_select_gpio(pin);
+      #if (ESP_IDF_VERSION_MAJOR >= 6)
+      esp_rom_gpio_pad_select_gpio(pin);
+      #else
+      gpio_pad_select_gpio(pin);
+      #endif
 		  //gpio_hi(pin);
 		  gpio_set_direction((gpio_num_t)pin, GPIO_MODE_OUTPUT);
 		  gpio_set_drive_capability((gpio_num_t)pin, (gpio_drive_cap_t)3);      // esp32s3 as well?
@@ -173,8 +187,14 @@ Modified heavily for the ESP32 HUB75 DMA library by:
     #if !defined (CONFIG_IDF_TARGET_ESP32S2)  
     // Can't compile if I2S1 if it doesn't exist with that hardware's IDF.... 
     else {
+  #if (ESP_IDF_VERSION_MAJOR >= 6) && defined(CONFIG_IDF_TARGET_ESP32)
+      DPORT_REG_SET_BIT(DPORT_PERIP_CLK_EN_REG, DPORT_I2S1_CLK_EN);
+      DPORT_REG_SET_BIT(DPORT_PERIP_RST_EN_REG, DPORT_I2S1_RST);
+      DPORT_REG_CLR_BIT(DPORT_PERIP_RST_EN_REG, DPORT_I2S1_RST);
+  #else
         periph_module_reset(PERIPH_I2S1_MODULE);
         periph_module_enable(PERIPH_I2S1_MODULE);
+  #endif
         iomux_clock = I2S1O_WS_OUT_IDX;
         irq_source = ETS_I2S1_INTR_SOURCE;
 
@@ -207,12 +227,20 @@ Modified heavily for the ESP32 HUB75 DMA library by:
      _gpio_pin_init(pins[i]);
 
     // Route clock signal to clock pin
-    gpio_matrix_out(_cfg.pin_wr, iomux_clock, _cfg.invert_pclk, 0); // inverst clock if required
+  #if (ESP_IDF_VERSION_MAJOR >= 6)
+    esp_rom_gpio_connect_out_signal(_cfg.pin_wr, iomux_clock, _cfg.invert_pclk, 0);
+  #else
+    gpio_matrix_out(_cfg.pin_wr, iomux_clock, _cfg.invert_pclk, 0);
+  #endif
   
     for (size_t i = 0; i < bus_width; i++) {
 
       if (pins[i] >= 0) {
+#if (ESP_IDF_VERSION_MAJOR >= 6)
+        esp_rom_gpio_connect_out_signal(pins[i], iomux_signal_base + i, false, false);
+#else
         gpio_matrix_out(pins[i], iomux_signal_base + i, false, false);
+#endif
       }
     }
 

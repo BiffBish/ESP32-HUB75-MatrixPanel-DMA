@@ -34,7 +34,11 @@ Contributors:
 
 #include <sys/types.h>
 #include <freertos/FreeRTOS.h>
-//#include <driver/i2s.h>
+#if (ESP_IDF_VERSION_MAJOR >= 6)
+#include <esp_rom_lldesc.h>
+#include <driver/i2s_types.h>
+#include <soc/i2s_struct.h>
+#else
 #include <rom/lldesc.h>
 #include <rom/gpio.h>
 #if (ESP_IDF_VERSION_MAJOR == 5)
@@ -43,8 +47,8 @@ Contributors:
 #include <driver/i2s.h>
 #include <soc/i2s_struct.h>
 #endif
-
 #include <soc/i2s_periph.h> //includes struct and reg
+#endif
 
 
 #define DMA_MAX (4096-4)

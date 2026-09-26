@@ -11,6 +11,10 @@ else()
     list(APPEND build_dependencies esp_lcd driver)
 endif()
 
+if(IDF_VERSION_MAJOR GREATER_EQUAL 6)
+  list(APPEND build_dependencies esp_driver_i2s esp_rom esp_hw_support soc)
+endif()
+
 if(${target} STREQUAL "esp32s3")
   list(APPEND extra_srcs src/platforms/${target}/gdma_lcd_parallel16.cpp)
 
