@@ -127,6 +127,8 @@ i2s_dev_t* getDev();
     void dma_transfer_stop();
 
     void flip_dma_output_buffer(int buffer_id);
+    // Not tracked on this platform: callers don't wait.
+    bool flip_complete() const { return true; }
   
   private:
 

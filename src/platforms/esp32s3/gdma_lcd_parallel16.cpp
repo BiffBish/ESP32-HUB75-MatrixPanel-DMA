@@ -32,6 +32,26 @@
   #include "esp_private/gpio.h"
 #endif  
 
+namespace
+{
+  // Double buffering: flip_dma_output_buffer() only relinks the descriptor ring,
+  // so the panels keep showing the old buffer until the DMA finishes its current
+  // pass. The last descriptor of each buffer has suc_eof set, so this interrupt
+  // fires at the end of every pass; the first one after a flip means the DMA has
+  // moved to the new buffer and the old one is safe to draw into again.
+  DRAM_ATTR volatile bool s_flipComplete = true;
+
+  IRAM_ATTR bool hub75_on_trans_eof(gdma_channel_handle_t dma_chan,
+                                    gdma_event_data_t* event_data, void* user_data)
+  {
+    (void)dma_chan;
+    (void)event_data;
+    (void)user_data;
+    s_flipComplete = true;
+    return false;  // no task woken
+  }
+}
+
 /*
   DRAM_ATTR volatile bool previousBufferFree = true;
  
@@ -274,6 +294,11 @@
     gdma_register_tx_event_callbacks(dma_chan, &tx_cbs, NULL);
 */
 
+    // End-of-pass interrupt for flip_complete() (see hub75_on_trans_eof).
+    static gdma_tx_event_callbacks_t hub75_tx_cbs = {};
+    hub75_tx_cbs.on_trans_eof = hub75_on_trans_eof;
+    gdma_register_tx_event_callbacks(dma_chan, &hub75_tx_cbs, NULL);
+
     // This uses a busy loop to wait for each DMA transfer to complete...
     // but the whole point of DMA is that one's code can do other work in
     // the interim. The CPU is totally free while the transfer runs!
@@ -441,12 +466,20 @@
        _dmadesc_a[_dmadesc_count-1].next =  (dma_descriptor_t *) &_dmadesc_a[0];  // setup loop    
        _dmadesc_b[_dmadesc_count-1].next =  (dma_descriptor_t *) &_dmadesc_a[0];  // flip across         
     }
+    // After relinking: the next end-of-pass is when the panels switch over. (An
+    // end-of-pass racing this line only means waiting one extra pass.)
+    s_flipComplete = false;
 /*   
     previousBufferFree = false;  
     while (!previousBufferFree);
 */
     
   } // end flip
+
+  bool Bus_Parallel16::flip_complete() const
+  {
+    return s_flipComplete;
+  }
 
 
 #endif

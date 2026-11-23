@@ -149,6 +149,9 @@
     void dma_transfer_stop();
 
      void flip_dma_output_buffer(int back_buffer_id);
+     // True once the panels show the buffer passed to the last flip, so the
+     // previous one can be drawn into without tearing.
+     bool flip_complete() const;
 
   private:
 

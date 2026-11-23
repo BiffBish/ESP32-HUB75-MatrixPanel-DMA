@@ -521,6 +521,140 @@ void MatrixPanel_I2S_DMA::updateMatrixDMABuffer(uint8_t red, uint8_t green, uint
   }                                      // colour depth loop (8)
 } // updateMatrixDMABuffer (full frame paint)
 
+/* Update the entire buffer from an RGB888 frame - one write per DMA word per bit-plane */
+bool MatrixPanel_I2S_DMA::updateMatrixDMABufferRGB888(const uint8_t *rgb, uint16_t width, uint16_t height)
+{
+  if (!initialized || rgb == nullptr || width != PIXELS_PER_ROW || height != m_cfg.mx_height)
+    return false;
+
+  // Same brightness compensation as the per-pixel path, one channel at a time.
+  const auto lum = [this](uint8_t value) -> uint16_t {
+    const uint8_t red = value, green = 0, blue = 0;
+    DO_BRIGHTNESS_COMPENSATION()
+    (void)green_val;
+    (void)blue_val;
+    return static_cast<uint16_t>(red_val);
+  };
+
+  const uint8_t depth = m_cfg.getPixelColorDepthBits();
+  const size_t rowStride = static_cast<size_t>(width) * 3u;
+  ESP32_I2S_DMA_STORAGE_TYPE *planes[PIXEL_COLOR_DEPTH_BITS_MAX];
+
+  // Spread tables: for each 8-bit input, its compensated value with bit d moved to
+  // byte d (planes 0-3 in s_spreadLo, 4-7 in s_spreadHi). OR-ing the six channels,
+  // each shifted by its RGB bit position, gives every plane's six colour bits at once,
+  // so each DMA word is one shift and mask instead of six bit extractions.
+  static uint32_t s_spreadLo[256];
+  static uint32_t s_spreadHi[256];
+  static uint8_t s_spreadDepth = 0;
+  if (depth <= 8)
+  {
+    if (s_spreadDepth != depth)
+    {
+      for (int v = 0; v < 256; ++v)
+      {
+        const uint16_t value = lum(static_cast<uint8_t>(v));
+        uint32_t lo = 0;
+        uint32_t hi = 0;
+        for (uint8_t d = 0; d < depth; ++d)
+        {
+          if ((value >> d) & 1u)
+          {
+            if (d < 4)
+              lo |= 1u << (8u * d);
+            else
+              hi |= 1u << (8u * (d - 4u));
+          }
+        }
+        s_spreadLo[v] = lo;
+        s_spreadHi[v] = hi;
+      }
+      s_spreadDepth = depth;
+    }
+
+    for (uint16_t row = 0; row < ROWS_PER_FRAME; ++row)
+    {
+      for (uint8_t d = 0; d < depth; ++d)
+      {
+        planes[d] = getRowDataPtr(row, d);
+      }
+      const uint8_t *top = rgb + static_cast<size_t>(row) * rowStride;
+      const uint8_t *bottom = top + static_cast<size_t>(ROWS_PER_FRAME) * rowStride;
+
+      for (uint16_t x = 0; x < width; ++x)
+      {
+        const uint32_t lo = s_spreadLo[top[0]] | (s_spreadLo[top[1]] << 1)
+            | (s_spreadLo[top[2]] << 2) | (s_spreadLo[bottom[0]] << 3)
+            | (s_spreadLo[bottom[1]] << 4) | (s_spreadLo[bottom[2]] << 5);
+        const uint32_t hi = s_spreadHi[top[0]] | (s_spreadHi[top[1]] << 1)
+            | (s_spreadHi[top[2]] << 2) | (s_spreadHi[bottom[0]] << 3)
+            | (s_spreadHi[bottom[1]] << 4) | (s_spreadHi[bottom[2]] << 5);
+        top += 3;
+        bottom += 3;
+
+        const uint16_t fx = ESP32_TX_FIFO_POSITION_ADJUST(x);
+        for (uint8_t d = 0; d < depth; ++d)
+        {
+          const uint32_t source = d < 4 ? lo : hi;
+          const uint16_t bits = static_cast<uint16_t>((source >> (8u * (d & 3u))) & 0x3Fu);
+          ESP32_I2S_DMA_STORAGE_TYPE &word = planes[d][fx];
+          word = static_cast<ESP32_I2S_DMA_STORAGE_TYPE>((word & BITMASK_RGB12_CLEAR) | bits);
+        }
+      }
+
+#if defined(SPIRAM_DMA_BUFFER)
+      for (uint8_t d = 0; d < depth; ++d)
+      {
+        Cache_WriteBack_Addr((uint32_t)planes[d], width * sizeof(ESP32_I2S_DMA_STORAGE_TYPE));
+      }
+#endif
+    }
+    return true;
+  }
+
+  // Deeper than 8 bit-planes: bit by bit.
+  for (uint16_t row = 0; row < ROWS_PER_FRAME; ++row)
+  {
+    for (uint8_t d = 0; d < depth; ++d)
+    {
+      planes[d] = getRowDataPtr(row, d);
+    }
+
+    const uint8_t *top = rgb + static_cast<size_t>(row) * rowStride;              // R1G1B1
+    const uint8_t *bottom = top + static_cast<size_t>(ROWS_PER_FRAME) * rowStride; // R2G2B2
+
+    for (uint16_t x = 0; x < width; ++x)
+    {
+      const uint16_t r1 = lum(top[0]), g1 = lum(top[1]), b1 = lum(top[2]);
+      const uint16_t r2 = lum(bottom[0]), g2 = lum(bottom[1]), b2 = lum(bottom[2]);
+      top += 3;
+      bottom += 3;
+
+      const uint16_t fx = ESP32_TX_FIFO_POSITION_ADJUST(x);
+      for (uint8_t d = 0; d < depth; ++d)
+      {
+        const uint16_t bits = static_cast<uint16_t>(
+            ((r1 >> d) & 1u)
+            | (((g1 >> d) & 1u) << 1)
+            | (((b1 >> d) & 1u) << 2)
+            | (((r2 >> d) & 1u) << 3)
+            | (((g2 >> d) & 1u) << 4)
+            | (((b2 >> d) & 1u) << 5));
+        ESP32_I2S_DMA_STORAGE_TYPE &word = planes[d][fx];
+        word = static_cast<ESP32_I2S_DMA_STORAGE_TYPE>((word & BITMASK_RGB12_CLEAR) | bits);
+      }
+    }
+
+#if defined(SPIRAM_DMA_BUFFER)
+    for (uint8_t d = 0; d < depth; ++d)
+    {
+      Cache_WriteBack_Addr((uint32_t)planes[d], width * sizeof(ESP32_I2S_DMA_STORAGE_TYPE));
+    }
+#endif
+  }
+  return true;
+} // updateMatrixDMABufferRGB888 (full frame from RGB888)
+
 /**
  * @brief - clears and reinitializes colour/control data in DMA buffs
  * When allocated, DMA buffs might be dirty, so we need to blank it and initialize ABCDE,LAT,OE control bits.

@@ -621,6 +621,22 @@ public:
    */
   static void color565to888(const uint16_t color, uint8_t &r, uint8_t &g, uint8_t &b);
 
+  // Writes a whole frame into the back buffer in one pass: rgb is row-major RGB888,
+  // exactly width() x height() pixels, in the same channel order drawPixelRGB888 takes.
+  // Each DMA word carries a row pair (y and y + height/2), so it is written once per
+  // colour bit-plane with control bits kept, instead of a clear plus one
+  // read-modify-write per pixel per plane. Returns false (and writes nothing) if the
+  // size does not match the panel chain.
+  bool updateMatrixDMABufferRGB888(const uint8_t *rgb, uint16_t width, uint16_t height);
+
+  // After flipDMABuffer(), the panels keep scanning the old buffer (now the back
+  // buffer) until the DMA finishes its pass; drawing into it before then tears.
+  // True when it is safe to draw; always true without double buffering.
+  inline bool isFlipComplete() const
+  {
+    return !m_cfg.double_buff || dma_bus.flip_complete();
+  }
+
   inline void flipDMABuffer()
   {
     if (!m_cfg.double_buff)
