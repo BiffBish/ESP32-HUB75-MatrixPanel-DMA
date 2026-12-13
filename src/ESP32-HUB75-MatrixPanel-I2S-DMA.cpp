@@ -144,6 +144,20 @@ bool MatrixPanel_I2S_DMA::setupDMA(const HUB75_I2S_CFG &_cfg)
   
 #if !defined(FORCE_COLOR_DEPTH)
 
+  /*
+   * Bit-plane timing. Each row first sends every bit plane once (the "all colour
+   * depths" pass), then repeats each plane above lsbMsbTransitionBit so that plane
+   * i is shown 2^(i - lsbMsbTransitionBit - 1) times in all: extraPasses(i) more.
+   * The panel shows a plane while the next one is clocked in, so a plane's light
+   * is set by the output-enable window stored in the plane sent after it.
+   * setBrightnessOE halves the window in plane (lsbMsbTransitionBit + 1)'s
+   * buffer, which (sent only after the transition plane) halves that plane's one
+   * showing. With lsbMsbTransitionBit 0 the planes light for 0.5, 1, 2, 4, 8, 16:
+   * binary. (The upstream count, 2^(i-1) extra passes on top of the first, gave
+   * 0.5, 2, 3, 5, 9, 16.5, measured on the visor, so some higher levels were
+   * dimmer than lower ones.)
+   */
+
   ESP_LOGI("I2S-DMA", "Minimum visual refresh rate (scan rate from panel top to bottom) requested: %d Hz", m_cfg.min_refresh_rate);
 
   while (1)
@@ -156,8 +170,7 @@ bool MatrixPanel_I2S_DMA::setupDMA(const HUB75_I2S_CFG &_cfg)
 
     // Now add the time for the remaining bit depths
     for (int i = lsbMsbTransitionBit + 1; i < m_cfg.getPixelColorDepthBits(); i++) {
-      //nsPerRow += (1 << (i - lsbMsbTransitionBit - 1)) * (m_cfg.getPixelColorDepthBits() - i) * nsPerLatch;
-	  nsPerRow += (1 << (i - lsbMsbTransitionBit - 1)) *  nsPerLatch;
+	  nsPerRow += extraPasses(i) * nsPerLatch;
 	}
 
     int nsPerFrame = nsPerRow * ROWS_PER_FRAME;
@@ -209,7 +222,7 @@ bool MatrixPanel_I2S_DMA::setupDMA(const HUB75_I2S_CFG &_cfg)
 
   // Add descriptors for MSB bits after transition
   for (int i = lsbMsbTransitionBit + 1; i < m_cfg.getPixelColorDepthBits(); i++) {
-    dma_descriptors_per_row += (1 << (i - lsbMsbTransitionBit - 1)) * dma_descs_per_row_1cdepth;
+    dma_descriptors_per_row += extraPasses(i) * dma_descs_per_row_1cdepth;
   }
   
   //dma_descriptors_per_row = 1;
@@ -270,7 +283,7 @@ bool MatrixPanel_I2S_DMA::setupDMA(const HUB75_I2S_CFG &_cfg)
 		  // because we sweep through to MSB each time, it divides the number of times we have to sweep in half (saving linked list RAM)
 		  // we need 2^(i - LSBMSB_TRANSITION_BIT - 1) == 1 << (i - LSBMSB_TRANSITION_BIT - 1) passes from i to MSB
 
-		  for (int k = 0; k < (1 << (i - lsbMsbTransitionBit - 1)); k++)
+		  for (int k = 0; k < extraPasses(i); k++)
 		  {		  
 			  // Link and send all colour data, all passes of everything in one hit.
 			  for (int dma_desc_1cdepth = 0; dma_desc_1cdepth < dma_descs_per_row_1cdepth; dma_desc_1cdepth++) 
