@@ -8,6 +8,7 @@
 #include <esp_log.h>
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
+#include "hub75_rgb888_pack.hpp"
 
 // #include <Arduino.h>
 #include "platforms/platform_detect.hpp"
@@ -895,6 +896,13 @@ private:
    */
   frameStruct frame_buffer[2];
   frameStruct *fb; // What framebuffer we are writing pixel changes to? (pointer to either frame_buffer[0] or frame_buffer[1] basically ) used within updateMatrixDMABuffer(...)
+
+  // What each DMA buffer was last packed with from a whole RGB888 frame
+  // (updateMatrixDMABufferRGB888, hub75_rgb888_pack.hpp), so the rows and
+  // stretches of a frame that have not changed are left alone. Forgotten
+  // whenever anything else writes colours into that buffer.
+  std::vector<hub75_pack::RowMemory::Row> m_rgb888Rows[2];
+  hub75_pack::RowMemory m_rgb888Memory[2];
 
   volatile int back_buffer_id = 0;      // If using double buffer, which one is NOT active (ie. being displayed) to write too?
   int brightness = 128;        // If you get ghosting... reduce brightness level. ((60/64)*255) seems to be the limit before ghosting on a 64 pixel wide physical panel for some panels.

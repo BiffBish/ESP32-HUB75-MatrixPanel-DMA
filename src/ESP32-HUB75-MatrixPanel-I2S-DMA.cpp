@@ -404,6 +404,7 @@ void IRAM_ATTR MatrixPanel_I2S_DMA::updateMatrixDMABuffer(uint16_t x_coord, uint
 {
   if (!initialized)
     return;
+  m_rgb888Memory[back_buffer_id & 1].Forget();
 
   /* 1) Check that the co-ordinates are within range, or it'll break everything big time.
    * Valid co-ordinates are from 0 to (MATRIX_XXXX-1)
@@ -482,6 +483,7 @@ void MatrixPanel_I2S_DMA::updateMatrixDMABuffer(uint8_t red, uint8_t green, uint
 {
   if (!initialized)
     return;
+  m_rgb888Memory[back_buffer_id & 1].Forget();
 
   /* https://ledshield.wordpress.com/2012/11/13/led-brightness-to-your-eye-gamma-correction-no/ */
   DO_BRIGHTNESS_COMPENSATION()  
@@ -553,79 +555,63 @@ bool MatrixPanel_I2S_DMA::updateMatrixDMABufferRGB888(const uint8_t *rgb, uint16
   const size_t rowStride = static_cast<size_t>(width) * 3u;
   ESP32_I2S_DMA_STORAGE_TYPE *planes[PIXEL_COLOR_DEPTH_BITS_MAX];
 
-  // Spread tables: for each 8-bit input, its compensated value with bit d moved to
-  // byte d (planes 0-3 in s_spreadLo, 4-7 in s_spreadHi). OR-ing the six channels,
-  // each shifted by its RGB bit position, gives every plane's six colour bits at once,
-  // so each DMA word is one shift and mask instead of six bit extractions.
-  static uint32_t s_spreadLo[256];
-  static uint32_t s_spreadHi[256];
-  static uint8_t s_spreadDepth = 0;
-  if (depth <= 8)
+  // Up to 8 planes: hub75_rgb888_pack.hpp (a spread table of each compensated
+  // value, a stretch of pixels packed plane by plane, and the rows and stretches
+  // this buffer already holds left alone).
+  static hub75_pack::SpreadTables s_tables;
+  if (depth <= hub75_pack::kMaxTablePlanes)
   {
-    if (s_spreadDepth != depth)
+    static_assert(sizeof(ESP32_I2S_DMA_STORAGE_TYPE) == sizeof(uint16_t), "hub75_rgb888_pack.hpp packs 16-bit DMA words");
+    static_assert(BITMASK_RGB12_CLEAR == (0xFFFFu & ~hub75_pack::kColourBits), "the colour bits are a DMA word's low six");
+    if (s_tables.depth != depth)
     {
-      for (int v = 0; v < 256; ++v)
-      {
-        const uint16_t value = lum(static_cast<uint8_t>(v));
-        uint32_t lo = 0;
-        uint32_t hi = 0;
-        for (uint8_t d = 0; d < depth; ++d)
-        {
-          if ((value >> d) & 1u)
-          {
-            if (d < 4)
-              lo |= 1u << (8u * d);
-            else
-              hi |= 1u << (8u * (d - 4u));
-          }
-        }
-        s_spreadLo[v] = lo;
-        s_spreadHi[v] = hi;
-      }
-      s_spreadDepth = depth;
+      s_tables.Build(depth, lum);
+      m_rgb888Memory[0].Forget();
+      m_rgb888Memory[1].Forget();
     }
-
-    for (uint16_t row = 0; row < ROWS_PER_FRAME; ++row)
+    const int buffer = back_buffer_id & 1;  // the one fb points at
+    hub75_pack::RowMemory &memory = m_rgb888Memory[buffer];
+    if (m_rgb888Rows[buffer].size() != static_cast<size_t>(ROWS_PER_FRAME))
     {
-      for (uint8_t d = 0; d < depth; ++d)
-      {
-        planes[d] = getRowDataPtr(row, d);
-      }
-      const uint8_t *top = rgb + static_cast<size_t>(row) * rowStride;
-      const uint8_t *bottom = top + static_cast<size_t>(ROWS_PER_FRAME) * rowStride;
-
-      for (uint16_t x = 0; x < width; ++x)
-      {
-        const uint32_t lo = s_spreadLo[top[0]] | (s_spreadLo[top[1]] << 1)
-            | (s_spreadLo[top[2]] << 2) | (s_spreadLo[bottom[0]] << 3)
-            | (s_spreadLo[bottom[1]] << 4) | (s_spreadLo[bottom[2]] << 5);
-        const uint32_t hi = s_spreadHi[top[0]] | (s_spreadHi[top[1]] << 1)
-            | (s_spreadHi[top[2]] << 2) | (s_spreadHi[bottom[0]] << 3)
-            | (s_spreadHi[bottom[1]] << 4) | (s_spreadHi[bottom[2]] << 5);
-        top += 3;
-        bottom += 3;
-
-        const uint16_t fx = ESP32_TX_FIFO_POSITION_ADJUST(x);
-        for (uint8_t d = 0; d < depth; ++d)
-        {
-          const uint32_t source = d < 4 ? lo : hi;
-          const uint16_t bits = static_cast<uint16_t>((source >> (8u * (d & 3u))) & 0x3Fu);
-          ESP32_I2S_DMA_STORAGE_TYPE &word = planes[d][fx];
-          word = static_cast<ESP32_I2S_DMA_STORAGE_TYPE>((word & BITMASK_RGB12_CLEAR) | bits);
-        }
-      }
-
-#if defined(SPIRAM_DMA_BUFFER)
-      for (uint8_t d = 0; d < depth; ++d)
-      {
-        Cache_WriteBack_Addr((uint32_t)planes[d], width * sizeof(ESP32_I2S_DMA_STORAGE_TYPE));
-      }
+      m_rgb888Rows[buffer].assign(static_cast<size_t>(ROWS_PER_FRAME), hub75_pack::RowMemory::Row{});
+      memory.row = m_rgb888Rows[buffer].data();
+      memory.rows = ROWS_PER_FRAME;
+      memory.Forget();
+    }
+#if defined(ESP32_THE_ORIG)
+    const bool swapPairs = true;  // the I2S Tx FIFO's order (ESP32_TX_FIFO_POSITION_ADJUST)
+#else
+    const bool swapPairs = false;
 #endif
-    }
+    hub75_pack::PackFrame(
+        rgb, width, ROWS_PER_FRAME, depth, s_tables, swapPairs, &memory,
+        [this, depth](int row, uint16_t **out) {
+          ESP32_I2S_DMA_STORAGE_TYPE *first = getRowDataPtr(row, 0);
+          const size_t plane = fb->rowBits[row]->width;
+          for (uint8_t d = 0; d < depth; ++d)
+          {
+            out[d] = first + d * plane;
+          }
+        },
+        [depth, width](int, uint16_t **packed) {
+#if defined(SPIRAM_DMA_BUFFER)
+          for (uint8_t d = 0; d < depth; ++d)
+          {
+            Cache_WriteBack_Addr((uint32_t)packed[d], width * sizeof(ESP32_I2S_DMA_STORAGE_TYPE));
+          }
+#else
+          (void)packed;
+          (void)depth;
+          (void)width;
+#endif
+        });
     return true;
   }
 
-  // Deeper than 8 bit-planes: bit by bit.
+  // Deeper than 8 bit-planes: without the tables, so every row is written and
+  // nothing is remembered.
+  m_rgb888Memory[0].Forget();
+  m_rgb888Memory[1].Forget();  // Deeper than 8 bit-planes: bit by bit.
   for (uint16_t row = 0; row < ROWS_PER_FRAME; ++row)
   {
     for (uint8_t d = 0; d < depth; ++d)
@@ -680,6 +666,7 @@ void MatrixPanel_I2S_DMA::clearFrameBuffer(bool _buff_id)
 {
   if (!initialized)
     return;
+  m_rgb888Memory[_buff_id ? 1 : 0].Forget();
 
   frameStruct *fb = &frame_buffer[_buff_id];
 
@@ -990,6 +977,7 @@ void MatrixPanel_I2S_DMA::hlineDMA(int16_t x_coord, int16_t y_coord, int16_t l, 
 {
   if (!initialized)
     return;
+  m_rgb888Memory[back_buffer_id & 1].Forget();
 
   if ((x_coord + l) < 1 || y_coord < 0 || l < 1 || x_coord >= PIXELS_PER_ROW || y_coord >= m_cfg.mx_height)
     return;
@@ -1074,6 +1062,7 @@ void MatrixPanel_I2S_DMA::vlineDMA(int16_t x_coord, int16_t y_coord, int16_t l, 
 {
   if (!initialized)
     return;
+  m_rgb888Memory[back_buffer_id & 1].Forget();
 
   if (x_coord < 0 || (y_coord + l) < 1 || l < 1 || x_coord >= PIXELS_PER_ROW || y_coord >= m_cfg.mx_height)
     return;
